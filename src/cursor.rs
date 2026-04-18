@@ -88,6 +88,7 @@ use std::{
     hash::{Hash, Hasher},
     iter,
     mem::{self, ManuallyDrop},
+    num::NonZeroUsize,
     ops::Range,
     ptr, slice,
 };
@@ -102,9 +103,132 @@ use crate::{
     utility_types::Delta,
 };
 
-enum Green {
-    Node { ptr: Cell<ptr::NonNull<GreenNodeData>> },
-    Token { ptr: ptr::NonNull<GreenTokenData> },
+/// `NodeData`'s pointer to its underlying green data, laid out as a single
+/// tagged pointer:
+///
+/// ```text
+///   bit 0 == 0: addresses a `GreenNodeData`
+///   bit 0 == 1: addresses a `GreenTokenData`
+/// ```
+///
+/// Both allocations are `ArcInner<HeaderSlice<..>>` whose first field is
+/// an `AtomicUsize`, so the low three bits of the underlying pointer are
+/// always zero; bit 0 is available for the tag.
+///
+/// An `enum Green { Node(..), Token(..) }` carrying these `NonNull`s is
+/// 16 bytes on 64-bit (1 discriminant byte, 7 bytes of alignment padding,
+/// 8 bytes of payload). Rust cannot niche-pack it because both variants
+/// already occupy `NonNull`'s niche. Manual tagging recovers those 8
+/// bytes per `NodeData`, which is relevant because cursor walks allocate
+/// `NodeData` for every node or token they visit - tens of millions per
+/// rust-analyzer session.
+///
+/// Same recipe as `GreenChild` in `green/node.rs`; see there for the
+/// size argument in more detail.
+///
+/// `Cell<NonNull<..>>` provides the interior mutability that
+/// `SyntaxNode::splice_children` needs when it rewrites a node's green
+/// data in place. Only the Node case is ever mutated (mutations at the
+/// green level never turn a node into a token), but carrying `Cell`
+/// uniformly is free - `Cell<T>` is just `UnsafeCell<T>` on the wire.
+///
+/// Invariant: the tagged pointer is produced by `Green::node` or
+/// `Green::token` from an 8-aligned `NonNull<GreenNodeData>` or
+/// `NonNull<GreenTokenData>`. Clearing bit 0 always recovers the original
+/// pointer of the indicated kind.
+#[repr(transparent)]
+struct Green {
+    tagged: Cell<ptr::NonNull<()>>,
+}
+
+// SAFETY: `Green` owns exactly one of `Cell<NonNull<GreenNodeData>>` or
+// `NonNull<GreenTokenData>`, both of which are `Send + Sync`. Only the
+// `NonNull<()>` field blocks the auto-impls.
+unsafe impl Send for Green {}
+unsafe impl Sync for Green {}
+
+impl Green {
+    const TOKEN_TAG: usize = 1;
+
+    #[inline]
+    fn node(ptr: ptr::NonNull<GreenNodeData>) -> Green {
+        debug_assert_eq!(ptr.addr().get() & Self::TOKEN_TAG, 0);
+        Green { tagged: Cell::new(ptr.cast()) }
+    }
+
+    #[inline]
+    fn token(ptr: ptr::NonNull<GreenTokenData>) -> Green {
+        debug_assert_eq!(ptr.addr().get() & Self::TOKEN_TAG, 0);
+        let tagged = ptr.cast::<()>().map_addr(|addr| {
+            // SAFETY: ORing any bit into a `NonZeroUsize` yields a
+            // `NonZeroUsize`.
+            unsafe { NonZeroUsize::new_unchecked(addr.get() | Self::TOKEN_TAG) }
+        });
+        Green { tagged: Cell::new(tagged) }
+    }
+
+    #[inline]
+    fn is_token(&self) -> bool {
+        self.tagged.get().addr().get() & Self::TOKEN_TAG != 0
+    }
+
+    /// Borrow the underlying green data as a reference. Safe: the
+    /// returned reference's lifetime is tied to `&self`, and the
+    /// refcount owned by `NodeData` keeps the allocation alive.
+    #[inline]
+    fn as_element_ref(&self) -> GreenElementRef<'_> {
+        let tagged = self.tagged.get();
+        let addr = tagged.addr().get();
+        if addr & Self::TOKEN_TAG == 0 {
+            let ptr: ptr::NonNull<GreenNodeData> = tagged.cast();
+            // SAFETY: see struct invariant and the comment on this method.
+            NodeOrToken::Node(unsafe { ptr.as_ref() })
+        } else {
+            let ptr: ptr::NonNull<GreenTokenData> = tagged
+                .map_addr(|_| {
+                    // SAFETY: bit 0 was ORed in by `Green::token`; masking
+                    // it off recovers the original non-zero address.
+                    unsafe { NonZeroUsize::new_unchecked(addr & !Self::TOKEN_TAG) }
+                })
+                .cast();
+            // SAFETY: mirror of the Node branch.
+            NodeOrToken::Token(unsafe { ptr.as_ref() })
+        }
+    }
+
+    /// Raw `NonNull<GreenNodeData>`. Caller asserts this `Green` holds a
+    /// Node; `debug_assert` catches misuse in debug builds.
+    #[inline]
+    fn node_ptr(&self) -> ptr::NonNull<GreenNodeData> {
+        debug_assert!(!self.is_token());
+        self.tagged.get().cast()
+    }
+
+    /// Raw `NonNull<GreenTokenData>`. Caller asserts this `Green` holds a
+    /// Token.
+    #[inline]
+    fn token_ptr(&self) -> ptr::NonNull<GreenTokenData> {
+        debug_assert!(self.is_token());
+        let tagged = self.tagged.get();
+        let untagged = tagged.addr().get() & !Self::TOKEN_TAG;
+        tagged
+            .map_addr(|_| {
+                // SAFETY: bit 0 was ORed in by `Green::token`; masking it
+                // off recovers the original non-zero address.
+                unsafe { NonZeroUsize::new_unchecked(untagged) }
+            })
+            .cast()
+    }
+
+    /// Replace the underlying node pointer. Caller asserts this `Green`
+    /// holds a Node; green-level mutations never turn a node into a token
+    /// or vice versa.
+    #[inline]
+    fn set_node(&self, new: ptr::NonNull<GreenNodeData>) {
+        debug_assert!(!self.is_token());
+        debug_assert_eq!(new.addr().get() & Self::TOKEN_TAG, 0);
+        self.tagged.set(new.cast());
+    }
 }
 
 struct _SyntaxElement;
@@ -206,13 +330,10 @@ unsafe fn free(mut data: ptr::NonNull<NodeData>) {
                     }
                 }
                 None => {
-                    match &node.green {
-                        Green::Node { ptr } => {
-                            let _ = GreenNode::from_raw(ptr.get());
-                        }
-                        Green::Token { ptr } => {
-                            let _ = GreenToken::from_raw(*ptr);
-                        }
+                    if node.green.is_token() {
+                        let _ = GreenToken::from_raw(node.green.token_ptr());
+                    } else {
+                        let _ = GreenNode::from_raw(node.green.node_ptr());
                     }
                     break;
                 }
@@ -299,9 +420,13 @@ impl NodeData {
 
     #[inline]
     fn key(&self) -> (ptr::NonNull<()>, TextSize) {
-        let ptr = match &self.green {
-            Green::Node { ptr } => ptr.get().cast(),
-            Green::Token { ptr } => ptr.cast(),
+        // The key is the untagged green pointer; the kind does not matter
+        // here (the allocation address is already unique across nodes and
+        // tokens).
+        let ptr = if self.green.is_token() {
+            self.green.token_ptr().cast()
+        } else {
+            self.green.node_ptr().cast()
         };
         (ptr, self.offset())
     }
@@ -309,7 +434,7 @@ impl NodeData {
     #[inline]
     fn parent_node(&self) -> Option<SyntaxNode> {
         let parent = self.parent()?;
-        debug_assert!(matches!(parent.green, Green::Node { .. }));
+        debug_assert!(!parent.green.is_token());
         parent.inc_rc();
         Some(SyntaxNode { ptr: ptr::NonNull::from(parent) })
     }
@@ -321,16 +446,18 @@ impl NodeData {
 
     #[inline]
     fn green(&self) -> GreenElementRef<'_> {
-        match &self.green {
-            Green::Node { ptr } => GreenElementRef::Node(unsafe { &*ptr.get().as_ptr() }),
-            Green::Token { ptr } => GreenElementRef::Token(unsafe { ptr.as_ref() }),
-        }
+        self.green.as_element_ref()
     }
     #[inline]
     fn green_siblings(&self) -> slice::Iter<GreenChild> {
-        match &self.parent().map(|it| &it.green) {
-            Some(Green::Node { ptr }) => unsafe { &*ptr.get().as_ptr() }.children().raw,
-            Some(Green::Token { .. }) => {
+        match self.parent() {
+            Some(parent) if !parent.green.is_token() => {
+                // SAFETY: the parent's green is known to be a Node (a
+                // Token parent would violate the tree invariant); its
+                // allocation stays live as long as `parent` is reachable.
+                unsafe { parent.green.node_ptr().as_ref() }.children().raw
+            }
+            Some(_) => {
                 debug_assert!(false);
                 [].iter()
             }
@@ -437,9 +564,9 @@ impl NodeData {
         let parent = self.parent_node()?;
         let index = self.index() as usize + 1;
         let offset = self.offset() + self.green().text_len();
-        self.green_siblings().nth(index).map(|child| {
-            SyntaxElement::new(child.as_ref(), parent, index as u32, offset)
-        })
+        self.green_siblings()
+            .nth(index)
+            .map(|child| SyntaxElement::new(child.as_ref(), parent, index as u32, offset))
     }
 
     fn next_sibling_or_token_by_kind(
@@ -522,9 +649,10 @@ impl NodeData {
         match self.green() {
             NodeOrToken::Node(green) => {
                 // Child is root, so it owns the green node. Steal it!
-                let child_green = match &child.green {
-                    Green::Node { ptr } => unsafe { GreenNode::from_raw(ptr.get()).into() },
-                    Green::Token { ptr } => unsafe { GreenToken::from_raw(*ptr).into() },
+                let child_green = if child.green.is_token() {
+                    unsafe { GreenToken::from_raw(child.green.token_ptr()).into() }
+                } else {
+                    unsafe { GreenNode::from_raw(child.green.node_ptr()).into() }
                 };
 
                 let green = green.insert_child(index, child_green);
@@ -537,10 +665,11 @@ impl NodeData {
         unsafe {
             let mut node = self;
             loop {
-                let old_green = match &node.green {
-                    Green::Node { ptr } => ptr.replace(ptr::NonNull::from(&*new_green)),
-                    Green::Token { .. } => unreachable!(),
-                };
+                // Green-level respine only ever walks through Nodes.
+                assert!(!node.green.is_token());
+                let old_ptr = node.green.node_ptr();
+                node.green.set_node(ptr::NonNull::from(&*new_green));
+                let old_green = old_ptr;
                 match node.parent() {
                     Some(parent) => match parent.green() {
                         NodeOrToken::Node(parent_green) => {
@@ -563,14 +692,12 @@ impl NodeData {
 
 impl SyntaxNode {
     pub fn new_root(green: GreenNode) -> SyntaxNode {
-        let green = GreenNode::into_raw(green);
-        let green = Green::Node { ptr: Cell::new(green) };
+        let green = Green::node(GreenNode::into_raw(green));
         SyntaxNode { ptr: NodeData::new(None, 0, 0.into(), green, false) }
     }
 
     pub fn new_root_mut(green: GreenNode) -> SyntaxNode {
-        let green = GreenNode::into_raw(green);
-        let green = Green::Node { ptr: Cell::new(green) };
+        let green = Green::node(GreenNode::into_raw(green));
         SyntaxNode { ptr: NodeData::new(None, 0, 0.into(), green, true) }
     }
 
@@ -581,7 +708,7 @@ impl SyntaxNode {
         offset: TextSize,
     ) -> SyntaxNode {
         let mutable = parent.data().mutable;
-        let green = Green::Node { ptr: Cell::new(green.into()) };
+        let green = Green::node(green.into());
         SyntaxNode { ptr: NodeData::new(Some(parent), index, offset, green, mutable) }
     }
 
@@ -710,12 +837,7 @@ impl SyntaxNode {
         for (index, child) in self.green_ref().children().raw.enumerate() {
             if matcher(child.as_ref().kind()) {
                 if let Some(green) = child.as_ref().into_node() {
-                    return Some(SyntaxNode::new_child(
-                        green,
-                        self.clone(),
-                        index as u32,
-                        offset,
-                    ));
+                    return Some(SyntaxNode::new_child(green, self.clone(), index as u32, offset));
                 }
             }
             offset += child.text_len();
@@ -812,7 +934,7 @@ impl SyntaxNode {
             Some((index, green, offset)) => {
                 data.index.set(index);
                 data.offset = offset;
-                data.green = Green::Node { ptr: Cell::new(green) };
+                data.green = Green::node(green);
                 Some(SyntaxNode { ptr })
             }
             None => {
@@ -1011,7 +1133,7 @@ impl SyntaxToken {
         offset: TextSize,
     ) -> SyntaxToken {
         let mutable = parent.data().mutable;
-        let green = Green::Token { ptr: green.into() };
+        let green = Green::token(green.into());
         SyntaxToken { ptr: NodeData::new(Some(parent), index, offset, green, mutable) }
     }
 
@@ -1252,11 +1374,11 @@ impl SyntaxElement {
                 data.offset = new_offset;
                 match child.as_ref() {
                     NodeOrToken::Node(node) => {
-                        data.green = Green::Node { ptr: Cell::new(node.into()) };
+                        data.green = Green::node(node.into());
                         Some(SyntaxElement::Node(SyntaxNode { ptr }))
                     }
                     NodeOrToken::Token(token) => {
-                        data.green = Green::Token { ptr: token.into() };
+                        data.green = Green::token(token.into());
                         Some(SyntaxElement::Token(SyntaxToken { ptr }))
                     }
                 }
@@ -1418,11 +1540,17 @@ impl Iterator for SyntaxNodeChildren {
         if !self.next_initialized {
             self.next = self.parent.first_child();
             self.next_initialized = true;
-        } else {
-            self.next = self.next.take().and_then(|next| next.to_next_sibling());
         }
-
-        self.next.clone()
+        // Advance the cursor *before* handing the element to the caller so
+        // that detaching the yielded element (a common pattern in mutation
+        // code like `splice_children`) does not break iteration. The
+        // `to_next_sibling` allocation-reuse optimization that motivated
+        // the lazy variant is not viable once the caller holds a clone of
+        // the yielded node, so retaining correctness here costs one extra
+        // NodeData allocation per step.
+        let current = self.next.take()?;
+        self.next = current.next_sibling();
+        Some(current)
     }
 }
 
@@ -1480,11 +1608,11 @@ impl Iterator for SyntaxElementChildren {
         if !self.next_initialized {
             self.next = self.parent.first_child_or_token();
             self.next_initialized = true;
-        } else {
-            self.next = self.next.take().and_then(|next| next.to_next_sibling_or_token());
         }
-
-        self.next.clone()
+        // See `SyntaxNodeChildren::next` for why we advance eagerly.
+        let current = self.next.take()?;
+        self.next = current.next_sibling_or_token();
+        Some(current)
     }
 }
 

@@ -53,20 +53,12 @@ mod tests {
 
         let tok_a = GreenToken::new(kind_tok_a, "foo");
         let tok_b = GreenToken::new(kind_tok_b, "bar");
-        let inner = GreenNode::new(
-            kind_node,
-            [GreenElement::from(tok_a.clone())].iter().cloned(),
-        );
+        let inner = GreenNode::new(kind_node, [GreenElement::from(tok_a.clone())].iter().cloned());
         // Parent contains one child of each kind so both tag values are
         // exercised by the read-back below.
         let root = GreenNode::new(
             kind_node,
-            [
-                GreenElement::from(tok_b.clone()),
-                GreenElement::from(inner.clone()),
-            ]
-            .iter()
-            .cloned(),
+            [GreenElement::from(tok_b.clone()), GreenElement::from(inner.clone())].iter().cloned(),
         );
 
         let mut children = root.children();
