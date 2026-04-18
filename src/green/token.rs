@@ -9,14 +9,25 @@ use countme::Count;
 
 use crate::{
     TextSize,
-    arc::{Arc, HeaderSlice, ThinArc},
+    arc::{Arc, HeaderSlice, SliceLen, ThinArc},
     green::SyntaxKind,
 };
 
+/// `text_len` lives in what used to be padding in the 8-byte header so
+/// `HeaderSlice` no longer needs its own `usize` length field; that saves
+/// 8 bytes of fixed per-token overhead on 64-bit.
 #[derive(PartialEq, Eq, Hash)]
 struct GreenTokenHead {
     kind: SyntaxKind,
+    text_len: u32,
     _c: Count<GreenToken>,
+}
+
+impl SliceLen for GreenTokenHead {
+    #[inline]
+    fn slice_len(&self) -> usize {
+        self.text_len as usize
+    }
 }
 
 type Repr = HeaderSlice<GreenTokenHead, [u8]>;
@@ -110,7 +121,8 @@ impl GreenToken {
     /// Creates new Token.
     #[inline]
     pub fn new(kind: SyntaxKind, text: &str) -> GreenToken {
-        let head = GreenTokenHead { kind, _c: Count::new() };
+        let text_len = u32::try_from(text.len()).expect("token text >= 4 GiB");
+        let head = GreenTokenHead { kind, text_len, _c: Count::new() };
         let ptr = ThinArc::from_header_and_iter(head, text.bytes());
         GreenToken { ptr }
     }

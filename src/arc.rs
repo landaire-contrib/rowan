@@ -238,11 +238,19 @@ impl<T: ?Sized + Hash> Hash for Arc<T> {
     }
 }
 
+/// A header stored in a [`HeaderSlice`] must report the length of its
+/// accompanying slice. Previously `HeaderSlice` stored the length as a
+/// dedicated `usize` field; pushing it into the header instead removes
+/// 8 bytes of fixed per-allocation overhead on 64-bit, which adds up at
+/// `GreenNode` scale (rust-analyzer holds tens of millions live).
+pub(crate) trait SliceLen {
+    fn slice_len(&self) -> usize;
+}
+
 #[derive(Debug, Eq, PartialEq, Hash, PartialOrd)]
 #[repr(C)]
 pub(crate) struct HeaderSlice<H, T: ?Sized> {
     pub(crate) header: H,
-    length: usize,
     slice: T,
 }
 
@@ -252,11 +260,12 @@ impl<H, T> HeaderSlice<H, [T]> {
     }
 }
 
-impl<H, T> Deref for HeaderSlice<H, [T; 0]> {
+impl<H: SliceLen, T> Deref for HeaderSlice<H, [T; 0]> {
     type Target = HeaderSlice<H, [T]>;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
-        let len = self.length;
+        let len = self.header.slice_len();
         let fake_slice: *const [T] = ptr::slice_from_raw_parts(self as *const _ as *const T, len);
         unsafe { &*(fake_slice as *const HeaderSlice<H, [T]>) }
     }
@@ -278,25 +287,26 @@ impl<H, T> Deref for HeaderSlice<H, [T; 0]> {
 /// `ThinArc` solves this by storing the length in the allocation itself,
 /// via `HeaderSlice`.
 #[repr(transparent)]
-pub(crate) struct ThinArc<H, T> {
+pub(crate) struct ThinArc<H: SliceLen, T> {
     ptr: ptr::NonNull<ArcInner<HeaderSlice<H, [T; 0]>>>,
     phantom: PhantomData<(H, T)>,
 }
 
-unsafe impl<H: Sync + Send, T: Sync + Send> Send for ThinArc<H, T> {}
-unsafe impl<H: Sync + Send, T: Sync + Send> Sync for ThinArc<H, T> {}
+unsafe impl<H: SliceLen + Sync + Send, T: Sync + Send> Send for ThinArc<H, T> {}
+unsafe impl<H: SliceLen + Sync + Send, T: Sync + Send> Sync for ThinArc<H, T> {}
 
 // Synthesize a fat pointer from a thin pointer.
-fn thin_to_thick<H, T>(
+#[inline]
+fn thin_to_thick<H: SliceLen, T>(
     thin: *mut ArcInner<HeaderSlice<H, [T; 0]>>,
 ) -> *mut ArcInner<HeaderSlice<H, [T]>> {
-    let len = unsafe { (*thin).data.length };
+    let len = unsafe { (*thin).data.header.slice_len() };
     let fake_slice: *mut [T] = ptr::slice_from_raw_parts_mut(thin as *mut T, len);
     // Transplants metadata.
     fake_slice as *mut ArcInner<HeaderSlice<H, [T]>>
 }
 
-impl<H, T> ThinArc<H, T> {
+impl<H: SliceLen, T> ThinArc<H, T> {
     /// Temporarily converts |self| into a bonafide Arc and exposes it to the
     /// provided callback. The refcount is not modified.
     #[inline]
@@ -365,9 +375,13 @@ impl<H, T> ThinArc<H, T> {
             //
             // Note that any panics here (i.e. from the iterator) are safe, since
             // we'll just leak the uninitialized memory.
+            //
+            // The slice length lives inside `header` (via `SliceLen`); callers
+            // set it before calling in. `debug_assert` catches drift between
+            // `header.slice_len()` and the iterator's reported length.
+            debug_assert_eq!(header.slice_len(), num_items);
             ptr::write(ptr::addr_of_mut!((*ptr).count), count);
             ptr::write(ptr::addr_of_mut!((*ptr).data.header), header);
-            ptr::write(ptr::addr_of_mut!((*ptr).data.length), num_items);
             if num_items != 0 {
                 let mut current = ptr::addr_of_mut!((*ptr).data.slice) as *mut T;
                 debug_assert_eq!(current as usize - buffer as usize, slice_offset);
@@ -390,7 +404,7 @@ impl<H, T> ThinArc<H, T> {
     }
 }
 
-impl<H, T> Deref for ThinArc<H, T> {
+impl<H: SliceLen, T> Deref for ThinArc<H, T> {
     type Target = HeaderSlice<H, [T]>;
 
     #[inline]
@@ -399,26 +413,30 @@ impl<H, T> Deref for ThinArc<H, T> {
     }
 }
 
-impl<H, T> Clone for ThinArc<H, T> {
+impl<H: SliceLen, T> Clone for ThinArc<H, T> {
     #[inline]
     fn clone(&self) -> Self {
         ThinArc::with_arc(self, |a| Arc::into_thin(a.clone()))
     }
 }
 
-impl<H, T> Drop for ThinArc<H, T> {
+impl<H: SliceLen, T> Drop for ThinArc<H, T> {
     #[inline]
     fn drop(&mut self) {
         let _ = Arc::from_thin(ThinArc { ptr: self.ptr, phantom: PhantomData });
     }
 }
 
-impl<H, T> Arc<HeaderSlice<H, [T]>> {
+impl<H: SliceLen, T> Arc<HeaderSlice<H, [T]>> {
     /// Converts an `Arc` into a `ThinArc`. This consumes the `Arc`, so the refcount
     /// is not modified.
     #[inline]
     pub(crate) fn into_thin(a: Self) -> ThinArc<H, T> {
-        assert_eq!(a.length, a.slice.len(), "Length needs to be correct for ThinArc to work");
+        assert_eq!(
+            a.header.slice_len(),
+            a.slice.len(),
+            "Length needs to be correct for ThinArc to work"
+        );
         let fat_ptr: *mut ArcInner<HeaderSlice<H, [T]>> = a.ptr();
         mem::forget(a);
         let thin_ptr = fat_ptr as *mut [usize] as *mut usize;
@@ -440,16 +458,16 @@ impl<H, T> Arc<HeaderSlice<H, [T]>> {
     }
 }
 
-impl<H: PartialEq, T: PartialEq> PartialEq for ThinArc<H, T> {
+impl<H: SliceLen + PartialEq, T: PartialEq> PartialEq for ThinArc<H, T> {
     #[inline]
     fn eq(&self, other: &ThinArc<H, T>) -> bool {
         **self == **other
     }
 }
 
-impl<H: Eq, T: Eq> Eq for ThinArc<H, T> {}
+impl<H: SliceLen + Eq, T: Eq> Eq for ThinArc<H, T> {}
 
-impl<H: Hash, T: Hash> Hash for ThinArc<H, T> {
+impl<H: SliceLen + Hash, T: Hash> Hash for ThinArc<H, T> {
     fn hash<HSR: Hasher>(&self, state: &mut HSR) {
         (**self).hash(state)
     }

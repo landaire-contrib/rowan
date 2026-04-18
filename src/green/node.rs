@@ -10,15 +10,42 @@ use countme::Count;
 
 use crate::{
     GreenToken, NodeOrToken, TextRange, TextSize,
-    arc::{Arc, HeaderSlice, ThinArc},
+    arc::{Arc, HeaderSlice, SliceLen, ThinArc},
     green::{GreenElement, GreenElementRef, SyntaxKind},
 };
 
+/// Header for a `GreenNode`'s `ThinArc` allocation.
+///
+/// `n_children` stores the slice length in-band so that `HeaderSlice` does
+/// not need a separate `usize` field for it. `kind` (2 bytes) plus
+/// `text_len` (4 bytes) plus `n_children` (2 bytes) leaves no padding; the
+/// header fits in 8 bytes and saves 8 bytes of fixed overhead per node
+/// compared with an out-of-band length.
+///
+/// Source-level field order is not load-bearing: the default `repr` is
+/// allowed to reorder, and does, to slot `n_children` into the padding
+/// after `kind`.
+///
+/// Invariant: `n_children` equals `self.data.slice.len()`. Maintained by
+/// `GreenNode::new`, which computes the child count up front and passes it
+/// into the header. `GreenNode::new` panics on overflow of `u16`, so trees
+/// with more than 65 535 direct children of a single parent are rejected
+/// at construction; this is a deliberate trade to keep the header at 8
+/// bytes. Widen to `u32` and accept 4 additional bytes per node if that
+/// limit becomes a problem for a real workload.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct GreenNodeHead {
     kind: SyntaxKind,
     text_len: TextSize,
+    n_children: u16,
     _c: Count<GreenNode>,
+}
+
+impl SliceLen for GreenNodeHead {
+    #[inline]
+    fn slice_len(&self) -> usize {
+        self.n_children as usize
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -202,8 +229,11 @@ impl GreenNode {
         I: IntoIterator<Item = GreenElement>,
         I::IntoIter: ExactSizeIterator,
     {
+        let children = children.into_iter();
+        let n_children = u16::try_from(children.len())
+            .expect("too many children for GreenNode: packed header caps at 65535");
         let mut text_len: TextSize = 0.into();
-        let children = children.into_iter().map(|el| {
+        let children = children.map(|el| {
             let rel_offset = text_len;
             text_len += el.text_len();
             match el {
@@ -213,7 +243,7 @@ impl GreenNode {
         });
 
         let data = ThinArc::from_header_and_iter(
-            GreenNodeHead { kind, text_len: 0.into(), _c: Count::new() },
+            GreenNodeHead { kind, text_len: 0.into(), n_children, _c: Count::new() },
             children,
         );
 
