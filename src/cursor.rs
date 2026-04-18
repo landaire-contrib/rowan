@@ -347,17 +347,24 @@ impl NodeData {
         if self.mutable { self.offset_mut() } else { self.offset }
     }
 
+    // Walks the parent chain, summing the relative offsets at each level.
+    // Each level scans preceding siblings to recover that level's
+    // `rel_offset` (see `GreenChild`'s doc for why the offset is not
+    // cached). The method is `#[cold]` because it only runs for mutable
+    // trees, where nodes cannot rely on the `offset` field; immutable
+    // trees read `offset` directly.
     #[cold]
     fn offset_mut(&self) -> TextSize {
         let mut res = TextSize::from(0);
-
         let mut node = self;
         while let Some(parent) = node.parent() {
             let green = parent.green().into_node().unwrap();
-            res += green.children().raw.nth(node.index() as usize).unwrap().rel_offset();
+            let self_index = node.index() as usize;
+            for child in green.children().raw.take(self_index) {
+                res += child.text_len();
+            }
             node = parent;
         }
-
         res
     }
 
@@ -373,56 +380,65 @@ impl NodeData {
         self.green().kind()
     }
 
-    fn next_sibling(&self) -> Option<SyntaxNode> {
-        let siblings = self.green_siblings().enumerate();
-        let index = self.index() as usize;
+    // Sibling navigation walks the parent's green children starting from
+    // `self`'s index, accumulating the target sibling's absolute offset
+    // from `self.offset()` and the `text_len` of children stepped over.
+    // See `GreenChild`'s doc comment for why children do not store a
+    // cached `rel_offset`.
 
-        siblings.skip(index + 1).find_map(|(index, child)| {
-            child.as_ref().into_node().and_then(|green| {
-                let parent = self.parent_node()?;
-                let offset = parent.offset() + child.rel_offset();
-                Some(SyntaxNode::new_child(green, parent, index as u32, offset))
-            })
-        })
+    fn next_sibling(&self) -> Option<SyntaxNode> {
+        let parent = self.parent_node()?;
+        let self_index = self.index() as usize;
+        let mut offset = self.offset() + self.green().text_len();
+        for (i, child) in self.green_siblings().enumerate().skip(self_index + 1) {
+            if let Some(green) = child.as_ref().into_node() {
+                return Some(SyntaxNode::new_child(green, parent, i as u32, offset));
+            }
+            offset += child.text_len();
+        }
+        None
     }
 
     fn next_sibling_by_kind(&self, matcher: &impl Fn(SyntaxKind) -> bool) -> Option<SyntaxNode> {
-        let siblings = self.green_siblings().enumerate();
-        let index = self.index() as usize;
-
-        siblings.skip(index + 1).find_map(|(index, child)| {
-            if !matcher(child.as_ref().kind()) {
-                return None;
+        let parent = self.parent_node()?;
+        let self_index = self.index() as usize;
+        let mut offset = self.offset() + self.green().text_len();
+        for (i, child) in self.green_siblings().enumerate().skip(self_index + 1) {
+            if matcher(child.as_ref().kind()) {
+                if let Some(green) = child.as_ref().into_node() {
+                    return Some(SyntaxNode::new_child(green, parent, i as u32, offset));
+                }
             }
-            child.as_ref().into_node().and_then(|green| {
-                let parent = self.parent_node()?;
-                let offset = parent.offset() + child.rel_offset();
-                Some(SyntaxNode::new_child(green, parent, index as u32, offset))
-            })
-        })
+            offset += child.text_len();
+        }
+        None
     }
 
     fn prev_sibling(&self) -> Option<SyntaxNode> {
-        let rev_siblings = self.green_siblings().enumerate().rev();
-        let index = rev_siblings.len().checked_sub(self.index() as usize)?;
-
-        rev_siblings.skip(index).find_map(|(index, child)| {
-            child.as_ref().into_node().and_then(|green| {
-                let parent = self.parent_node()?;
-                let offset = parent.offset() + child.rel_offset();
-                Some(SyntaxNode::new_child(green, parent, index as u32, offset))
-            })
-        })
+        let parent = self.parent_node()?;
+        let self_index = self.index() as usize;
+        // Iterate over indices `self_index - 1` down to `0` on the
+        // reversed iterator. `skip_from_rev` is the number of entries at
+        // the tail of the forward iterator (index >= self_index) that the
+        // reversed iterator yields first and that we want to drop.
+        let total_siblings = self.green_siblings().len();
+        let skip_from_rev = total_siblings - self_index;
+        let mut offset = self.offset();
+        for (i, child) in self.green_siblings().enumerate().rev().skip(skip_from_rev) {
+            offset -= child.text_len();
+            if let Some(green) = child.as_ref().into_node() {
+                return Some(SyntaxNode::new_child(green, parent, i as u32, offset));
+            }
+        }
+        None
     }
 
     fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-        let mut siblings = self.green_siblings().enumerate();
+        let parent = self.parent_node()?;
         let index = self.index() as usize + 1;
-
-        siblings.nth(index).and_then(|(index, child)| {
-            let parent = self.parent_node()?;
-            let offset = parent.offset() + child.rel_offset();
-            Some(SyntaxElement::new(child.as_ref(), parent, index as u32, offset))
+        let offset = self.offset() + self.green().text_len();
+        self.green_siblings().nth(index).map(|child| {
+            SyntaxElement::new(child.as_ref(), parent, index as u32, offset)
         })
     }
 
@@ -430,28 +446,24 @@ impl NodeData {
         &self,
         matcher: &impl Fn(SyntaxKind) -> bool,
     ) -> Option<SyntaxElement> {
-        let siblings = self.green_siblings().enumerate();
-        let index = self.index() as usize;
-
-        siblings.skip(index + 1).find_map(|(index, child)| {
-            if !matcher(child.as_ref().kind()) {
-                return None;
+        let parent = self.parent_node()?;
+        let self_index = self.index() as usize;
+        let mut offset = self.offset() + self.green().text_len();
+        for (i, child) in self.green_siblings().enumerate().skip(self_index + 1) {
+            if matcher(child.as_ref().kind()) {
+                return Some(SyntaxElement::new(child.as_ref(), parent, i as u32, offset));
             }
-            let parent = self.parent_node()?;
-            let offset = parent.offset() + child.rel_offset();
-            Some(SyntaxElement::new(child.as_ref(), parent, index as u32, offset))
-        })
+            offset += child.text_len();
+        }
+        None
     }
 
     fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-        let mut siblings = self.green_siblings().enumerate();
+        let parent = self.parent_node()?;
         let index = self.index().checked_sub(1)? as usize;
-
-        siblings.nth(index).and_then(|(index, child)| {
-            let parent = self.parent_node()?;
-            let offset = parent.offset() + child.rel_offset();
-            Some(SyntaxElement::new(child.as_ref(), parent, index as u32, offset))
-        })
+        let prev = self.green_siblings().nth(index)?;
+        let offset = self.offset() - prev.text_len();
+        Some(SyntaxElement::new(prev.as_ref(), parent, index as u32, offset))
     }
 
     fn detach(&self) {
@@ -683,79 +695,90 @@ impl SyntaxNode {
     }
 
     pub fn first_child(&self) -> Option<SyntaxNode> {
-        self.green_ref().children().raw.enumerate().find_map(|(index, child)| {
-            child.as_ref().into_node().map(|green| {
-                SyntaxNode::new_child(
-                    green,
-                    self.clone(),
-                    index as u32,
-                    self.offset() + child.rel_offset(),
-                )
-            })
-        })
+        let mut offset = self.offset();
+        for (index, child) in self.green_ref().children().raw.enumerate() {
+            if let Some(green) = child.as_ref().into_node() {
+                return Some(SyntaxNode::new_child(green, self.clone(), index as u32, offset));
+            }
+            offset += child.text_len();
+        }
+        None
     }
 
     pub fn first_child_by_kind(&self, matcher: &impl Fn(SyntaxKind) -> bool) -> Option<SyntaxNode> {
-        self.green_ref().children().raw.enumerate().find_map(|(index, child)| {
-            if !matcher(child.as_ref().kind()) {
-                return None;
+        let mut offset = self.offset();
+        for (index, child) in self.green_ref().children().raw.enumerate() {
+            if matcher(child.as_ref().kind()) {
+                if let Some(green) = child.as_ref().into_node() {
+                    return Some(SyntaxNode::new_child(
+                        green,
+                        self.clone(),
+                        index as u32,
+                        offset,
+                    ));
+                }
             }
-            child.as_ref().into_node().map(|green| {
-                SyntaxNode::new_child(
-                    green,
-                    self.clone(),
-                    index as u32,
-                    self.offset() + child.rel_offset(),
-                )
-            })
-        })
+            offset += child.text_len();
+        }
+        None
     }
 
     pub fn last_child(&self) -> Option<SyntaxNode> {
-        self.green_ref().children().raw.enumerate().rev().find_map(|(index, child)| {
-            child.as_ref().into_node().map(|green| {
-                SyntaxNode::new_child(
-                    green,
-                    self.clone(),
-                    index as u32,
-                    self.offset() + child.rel_offset(),
-                )
-            })
-        })
+        // Walking from the end uses the invariant
+        // `self.text_len() == sum(children.text_len())`: start at
+        // `self.offset() + self.text_len()` and subtract each child's
+        // `text_len` as we step backward. O(distance from end to the
+        // last node child).
+        let mut offset = self.offset() + self.green_ref().text_len();
+        for (index, child) in self.green_ref().children().raw.enumerate().rev() {
+            offset -= child.text_len();
+            if let Some(green) = child.as_ref().into_node() {
+                return Some(SyntaxNode::new_child(green, self.clone(), index as u32, offset));
+            }
+        }
+        None
     }
 
     pub fn first_child_or_token(&self) -> Option<SyntaxElement> {
-        self.green_ref().children().raw.next().map(|child| {
-            SyntaxElement::new(child.as_ref(), self.clone(), 0, self.offset() + child.rel_offset())
-        })
+        let offset = self.offset();
+        self.green_ref()
+            .children()
+            .raw
+            .next()
+            .map(|child| SyntaxElement::new(child.as_ref(), self.clone(), 0, offset))
     }
 
     pub fn first_child_or_token_by_kind(
         &self,
         matcher: &impl Fn(SyntaxKind) -> bool,
     ) -> Option<SyntaxElement> {
-        self.green_ref().children().raw.enumerate().find_map(|(index, child)| {
-            if !matcher(child.as_ref().kind()) {
-                return None;
+        let mut offset = self.offset();
+        for (index, child) in self.green_ref().children().raw.enumerate() {
+            if matcher(child.as_ref().kind()) {
+                return Some(SyntaxElement::new(
+                    child.as_ref(),
+                    self.clone(),
+                    index as u32,
+                    offset,
+                ));
             }
-            Some(SyntaxElement::new(
-                child.as_ref(),
-                self.clone(),
-                index as u32,
-                self.offset() + child.rel_offset(),
-            ))
-        })
+            offset += child.text_len();
+        }
+        None
     }
 
     pub fn last_child_or_token(&self) -> Option<SyntaxElement> {
-        self.green_ref().children().raw.enumerate().next_back().map(|(index, child)| {
-            SyntaxElement::new(
-                child.as_ref(),
-                self.clone(),
-                index as u32,
-                self.offset() + child.rel_offset(),
-            )
-        })
+        // Uses the same invariant as `last_child`
+        // (`self.text_len() == sum(children.text_len())`) to derive the
+        // last child's offset directly as
+        // `self.offset() + self.text_len() - last.text_len()`, avoiding
+        // an O(n) scan.
+        let parent_len = self.green_ref().text_len();
+        let n = self.green_ref().children().raw.len();
+        let last_index = n.checked_sub(1)?;
+        let last = self.green_ref().children().raw.nth(last_index)?;
+        let offset = self.offset() + parent_len - last.text_len();
+        Some(SyntaxElement::new(last.as_ref(), self.clone(), last_index as u32, offset))
     }
 
     // if possible (i.e. unshared), consume self and advance it to point to the next sibling
@@ -771,26 +794,33 @@ impl SyntaxNode {
         assert!(data.rc.get() == 1);
 
         let parent = data.parent_node()?;
-        let parent_offset = parent.offset();
-        let siblings = parent.green_ref().children().raw.enumerate();
-        let index = data.index() as usize;
-
-        siblings
-            .skip(index + 1)
-            .find_map(|(index, child)| {
-                child.as_ref().into_node().map(|green| (green, index as u32, child.rel_offset()))
-            })
-            .map(|(green, index, rel_offset)| {
+        // Walk forward from `self` to the next node sibling, accumulating
+        // the absolute offset. `data.offset` here is `self`'s absolute
+        // offset; we start just past it.
+        let siblings = parent.green_ref().children().raw;
+        let self_index = data.index() as usize;
+        let mut offset = data.offset + data.green().text_len();
+        let mut found: Option<(u32, ptr::NonNull<GreenNodeData>, TextSize)> = None;
+        for (i, child) in siblings.enumerate().skip(self_index + 1) {
+            if let Some(green) = child.as_ref().into_node() {
+                found = Some((i as u32, green.into(), offset));
+                break;
+            }
+            offset += child.text_len();
+        }
+        match found {
+            Some((index, green, offset)) => {
                 data.index.set(index);
-                data.offset = parent_offset + rel_offset;
-                data.green = Green::Node { ptr: Cell::new(green.into()) };
-                SyntaxNode { ptr }
-            })
-            .or_else(|| {
+                data.offset = offset;
+                data.green = Green::Node { ptr: Cell::new(green) };
+                Some(SyntaxNode { ptr })
+            }
+            None => {
                 data.dec_rc();
                 unsafe { free(ptr) };
                 None
-            })
+            }
+        }
     }
 
     pub fn next_sibling(&self) -> Option<SyntaxNode> {
@@ -1210,17 +1240,17 @@ impl SyntaxElement {
         let data = unsafe { ptr.as_mut() };
 
         let parent = data.parent_node()?;
-        let parent_offset = parent.offset();
-        let siblings = parent.green_ref().children().raw.enumerate();
-        let index = data.index() as usize;
+        // The next sibling (of any kind) sits immediately after `self` in
+        // text, so its absolute offset is `self.offset + self.text_len`.
+        // O(1) because we do not have to scan over intervening siblings.
+        let new_offset = data.offset + data.green().text_len();
+        let self_index = data.index() as usize;
 
-        siblings
-            .skip(index + 1)
-            .map(|(index, green)| {
-                data.index.set(index as u32);
-                data.offset = parent_offset + green.rel_offset();
-
-                match green.as_ref() {
+        match parent.green_ref().children().raw.nth(self_index + 1) {
+            Some(child) => {
+                data.index.set((self_index + 1) as u32);
+                data.offset = new_offset;
+                match child.as_ref() {
                     NodeOrToken::Node(node) => {
                         data.green = Green::Node { ptr: Cell::new(node.into()) };
                         Some(SyntaxElement::Node(SyntaxNode { ptr }))
@@ -1230,14 +1260,13 @@ impl SyntaxElement {
                         Some(SyntaxElement::Token(SyntaxToken { ptr }))
                     }
                 }
-            })
-            .next()
-            .flatten()
-            .or_else(|| {
+            }
+            None => {
                 data.dec_rc();
                 unsafe { free(ptr) };
                 None
-            })
+            }
+        }
     }
 
     pub fn next_sibling_or_token_by_kind(

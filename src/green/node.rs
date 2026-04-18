@@ -3,13 +3,14 @@ use std::{
     fmt,
     iter::{self, FusedIterator},
     mem::{self, ManuallyDrop},
+    num::NonZeroUsize,
     ops, ptr, slice,
 };
 
 use countme::Count;
 
 use crate::{
-    GreenToken, NodeOrToken, TextRange, TextSize,
+    GreenToken, GreenTokenData, NodeOrToken, TextRange, TextSize,
     arc::{Arc, HeaderSlice, SliceLen, ThinArc},
     green::{GreenElement, GreenElementRef, SyntaxKind},
 };
@@ -48,11 +49,191 @@ impl SliceLen for GreenNodeHead {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub(crate) enum GreenChild {
-    Node { rel_offset: TextSize, node: GreenNode },
-    Token { rel_offset: TextSize, token: GreenToken },
+/// A child of a `GreenNode`, laid out as a single tagged pointer:
+///
+/// ```text
+///   bit 0 == 0: addresses a `GreenNodeData`
+///   bit 0 == 1: addresses a `GreenTokenData`
+/// ```
+///
+/// The tag bit is carved out of the pointer's low bits, which are always
+/// zero because both `GreenNodeData` and `GreenTokenData` are allocated
+/// inside an `ArcInner<HeaderSlice<..>>` whose first field is an
+/// `AtomicUsize` (alignment 8). Clearing the tag recovers the original
+/// 8-aligned pointer.
+///
+/// An `enum GreenChild { Node(GreenNode), Token(GreenToken) }` is 16 bytes
+/// on 64-bit: 1 byte discriminant plus 7 bytes of alignment padding plus
+/// 8 bytes of `NonNull` payload. Rust cannot niche-optimise the
+/// discriminant into the `NonNull`'s niche because both variants already
+/// occupy it. Manual pointer tagging reclaims those 8 bytes per child,
+/// which is worth the extra arithmetic: on a `rust-analyzer` workload we
+/// see tens of millions of live children and the saving is hundreds of
+/// megabytes of resident memory.
+///
+/// There is no cached `rel_offset` per child. Absolute offsets are
+/// recomputed on demand from the sum of preceding siblings' `text_len`;
+/// see the navigation methods in `cursor.rs`. The cursor already walks
+/// siblings one at a time, so the extra cost is one add per step, not a
+/// change in asymptotic complexity.
+///
+/// Invariant: `self.tagged` is obtained from either `GreenNode::into_raw`
+/// (bit 0 clear) or `GreenToken::into_raw` (bit 0 set). Clearing bit 0
+/// recovers a valid `NonNull<GreenNodeData>` or `NonNull<GreenTokenData>`,
+/// respectively. The `GreenChild` holds exactly one refcount on that
+/// allocation; `Drop` releases it.
+#[repr(transparent)]
+pub(crate) struct GreenChild {
+    tagged: ptr::NonNull<()>,
+}
+
+// SAFETY: `GreenChild` owns either a `GreenNode` or a `GreenToken`; both
+// are `Send + Sync`. Only the `NonNull<()>` field blocks the auto-impl.
+unsafe impl Send for GreenChild {}
+unsafe impl Sync for GreenChild {}
+
+impl GreenChild {
+    const TOKEN_TAG: usize = 1;
+
+    /// Takes ownership of `node`'s refcount. `Drop` on the resulting
+    /// `GreenChild` releases it.
+    #[inline]
+    fn from_node(node: GreenNode) -> Self {
+        let raw: ptr::NonNull<GreenNodeData> = GreenNode::into_raw(node);
+        debug_assert_eq!(raw.addr().get() & Self::TOKEN_TAG, 0);
+        GreenChild { tagged: raw.cast() }
+    }
+
+    /// Takes ownership of `token`'s refcount. `Drop` on the resulting
+    /// `GreenChild` releases it.
+    #[inline]
+    fn from_token(token: GreenToken) -> Self {
+        let raw: ptr::NonNull<GreenTokenData> = GreenToken::into_raw(token);
+        debug_assert_eq!(raw.addr().get() & Self::TOKEN_TAG, 0);
+        let tagged = raw.cast::<()>().map_addr(|addr| {
+            // SAFETY: ORing any bit into a `NonZeroUsize` yields a
+            // `NonZeroUsize`.
+            unsafe { NonZeroUsize::new_unchecked(addr.get() | Self::TOKEN_TAG) }
+        });
+        GreenChild { tagged }
+    }
+
+    #[inline]
+    pub(crate) fn as_ref(&self) -> GreenElementRef<'_> {
+        let addr = self.tagged.addr().get();
+        if addr & Self::TOKEN_TAG == 0 {
+            let ptr: ptr::NonNull<GreenNodeData> = self.tagged.cast();
+            // SAFETY: per the struct invariant, a clear tag bit means
+            // `self.tagged` is the original `NonNull<GreenNodeData>` from
+            // `from_node`. The allocation lives for at least as long as
+            // `self` because we hold a refcount on it.
+            NodeOrToken::Node(unsafe { ptr.as_ref() })
+        } else {
+            let ptr: ptr::NonNull<GreenTokenData> = self
+                .tagged
+                .map_addr(|_| {
+                    // SAFETY: masking off a bit that was ORed in by
+                    // `from_token` recovers the original non-zero address.
+                    unsafe { NonZeroUsize::new_unchecked(addr & !Self::TOKEN_TAG) }
+                })
+                .cast();
+            // SAFETY: mirror of the Node branch.
+            NodeOrToken::Token(unsafe { ptr.as_ref() })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn text_len(&self) -> TextSize {
+        self.as_ref().text_len()
+    }
+}
+
+impl Clone for GreenChild {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self.as_ref() {
+            NodeOrToken::Node(n) => GreenChild::from_node(n.to_owned()),
+            NodeOrToken::Token(t) => GreenChild::from_token(t.to_owned()),
+        }
+    }
+}
+
+impl Drop for GreenChild {
+    #[inline]
+    fn drop(&mut self) {
+        let addr = self.tagged.addr().get();
+        if addr & Self::TOKEN_TAG == 0 {
+            // SAFETY: Reconstitutes the owned `GreenNode` passed into
+            // `from_node`. Its `Drop` releases the refcount exactly once.
+            let _ = unsafe { GreenNode::from_raw(self.tagged.cast()) };
+        } else {
+            let raw = self
+                .tagged
+                .map_addr(|_| {
+                    // SAFETY: same bit-masking argument as `as_ref`.
+                    unsafe { NonZeroUsize::new_unchecked(addr & !Self::TOKEN_TAG) }
+                })
+                .cast::<GreenTokenData>();
+            // SAFETY: mirror of the Node branch, for `GreenToken`.
+            let _ = unsafe { GreenToken::from_raw(raw) };
+        }
+    }
+}
+
+impl PartialEq for GreenChild {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self.as_ref(), other.as_ref()) {
+            (NodeOrToken::Node(a), NodeOrToken::Node(b)) => a == b,
+            (NodeOrToken::Token(a), NodeOrToken::Token(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+impl Eq for GreenChild {}
+
+impl std::hash::Hash for GreenChild {
+    // Content-based, to stay consistent with the content-based `PartialEq`
+    // above. The kind is folded in as a leading byte so that a node with
+    // the same content as a token does not collide.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self.as_ref() {
+            NodeOrToken::Node(n) => {
+                0u8.hash(state);
+                hash_node_data(n, state);
+            }
+            NodeOrToken::Token(t) => {
+                1u8.hash(state);
+                hash_token_data(t, state);
+            }
+        }
+    }
+}
+
+#[inline]
+fn hash_node_data<H: std::hash::Hasher>(node: &GreenNodeData, state: &mut H) {
+    use std::hash::Hash;
+    node.kind().hash(state);
+    node.text_len().hash(state);
+    for child in node.slice() {
+        child.hash(state);
+    }
+}
+
+#[inline]
+fn hash_token_data<H: std::hash::Hasher>(token: &GreenTokenData, state: &mut H) {
+    use std::hash::Hash;
+    token.kind().hash(state);
+    token.text().hash(state);
+}
+
+impl fmt::Debug for GreenChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.as_ref() {
+            NodeOrToken::Node(n) => f.debug_tuple("Node").field(n).finish(),
+            NodeOrToken::Token(t) => f.debug_tuple("Token").field(t).finish(),
+        }
+    }
 }
 
 type Repr = HeaderSlice<GreenNodeHead, [GreenChild]>;
@@ -163,20 +344,42 @@ impl GreenNodeData {
         Children { raw: self.slice().iter() }
     }
 
+    /// Returns `(index, rel_offset, element)` for the child whose range
+    /// contains `rel_range`, if any.
+    ///
+    /// Linear rather than binary search: children do not store a cached
+    /// `rel_offset`, so we accumulate one as we go. Typical syntax nodes
+    /// have a handful of direct children, and this function is not on the
+    /// cursor hot path; the per-child memory win from the tagged-pointer
+    /// layout buys back the extra adds many times over.
+    ///
+    /// For an empty `rel_range` sitting exactly on a child boundary the
+    /// returned child is the one that *ends* at that offset. This is the
+    /// behaviour external callers depend on: they pass empty ranges to
+    /// locate the child under a cursor positioned at a boundary, and
+    /// expect to land on the preceding child rather than the following
+    /// one.
     pub(crate) fn child_at_range(
         &self,
         rel_range: TextRange,
     ) -> Option<(usize, TextSize, GreenElementRef<'_>)> {
-        let idx = self
-            .slice()
-            .binary_search_by(|it| {
-                let child_range = it.rel_range();
-                TextRange::ordering(child_range, rel_range)
-            })
-            // XXX: this handles empty ranges
-            .unwrap_or_else(|it| it.saturating_sub(1));
-        let child = &self.slice().get(idx).filter(|it| it.rel_range().contains_range(rel_range))?;
-        Some((idx, child.rel_offset(), child.as_ref()))
+        let mut offset = TextSize::from(0);
+        let mut found: Option<(usize, TextSize, GreenElementRef<'_>)> = None;
+        for (idx, child) in self.slice().iter().enumerate() {
+            let child_start = offset;
+            let child_end = offset + child.text_len();
+            offset = child_end;
+
+            if child_start <= rel_range.start() {
+                found = Some((idx, child_start, child.as_ref()));
+            }
+            if child_end >= rel_range.end() {
+                break;
+            }
+        }
+        let (idx, start, element) = found?;
+        let range = TextRange::at(start, element.text_len());
+        if range.contains_range(rel_range) { Some((idx, start, element)) } else { None }
     }
 
     #[must_use]
@@ -234,11 +437,10 @@ impl GreenNode {
             .expect("too many children for GreenNode: packed header caps at 65535");
         let mut text_len: TextSize = 0.into();
         let children = children.map(|el| {
-            let rel_offset = text_len;
             text_len += el.text_len();
             match el {
-                NodeOrToken::Node(node) => GreenChild::Node { rel_offset, node },
-                NodeOrToken::Token(token) => GreenChild::Token { rel_offset, token },
+                NodeOrToken::Node(node) => GreenChild::from_node(node),
+                NodeOrToken::Token(token) => GreenChild::from_token(token),
             }
         });
 
@@ -272,29 +474,6 @@ impl GreenNode {
             let arc = mem::transmute::<Arc<ReprThin>, ThinArc<GreenNodeHead, GreenChild>>(arc);
             GreenNode { ptr: arc }
         }
-    }
-}
-
-impl GreenChild {
-    #[inline]
-    pub(crate) fn as_ref(&self) -> GreenElementRef {
-        match self {
-            GreenChild::Node { node, .. } => NodeOrToken::Node(node),
-            GreenChild::Token { token, .. } => NodeOrToken::Token(token),
-        }
-    }
-    #[inline]
-    pub(crate) fn rel_offset(&self) -> TextSize {
-        match self {
-            GreenChild::Node { rel_offset, .. } | GreenChild::Token { rel_offset, .. } => {
-                *rel_offset
-            }
-        }
-    }
-    #[inline]
-    fn rel_range(&self) -> TextRange {
-        let len = self.as_ref().text_len();
-        TextRange::at(self.rel_offset(), len)
     }
 }
 
@@ -387,12 +566,16 @@ impl FusedIterator for Children<'_> {}
 #[cfg(test)]
 mod test {
 
+    /// `GreenChild` is load-bearing for rowan's memory footprint: a
+    /// regression that accidentally fattens it (for example by adding a
+    /// field or switching back to an enum) would cost hundreds of
+    /// megabytes at rust-analyzer scale. Pin the size with an assert.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn check_green_child_size() {
         use super::GreenChild;
         use std::mem;
 
-        assert_eq!(mem::size_of::<GreenChild>(), mem::size_of::<usize>() * 2);
+        assert_eq!(mem::size_of::<GreenChild>(), mem::size_of::<usize>());
     }
 }
