@@ -72,6 +72,22 @@ impl<L: Language> SyntaxNodePtr<L> {
     /// Panics if the provided node is mutable
     pub fn new(node: &SyntaxNode<L>) -> Self {
         assert!(!node.is_mutable(), "tree is mutable");
+        Self::new_in_mutable_tree(node)
+    }
+
+    /// Like [`Self::new`], but skips the immutability assertion on `node`.
+    ///
+    /// A [`SyntaxNodePtr`] identifies a node by its `(kind, text_range)` pair.
+    /// Any mutation that shifts offsets invalidates the stored range. The
+    /// assertion in [`Self::new`] catches the common footgun of creating a
+    /// pointer from a tree that has been or will be mutated.
+    ///
+    /// Some valid uses are outside that net, for example walking a
+    /// just-cloned mutable tree to record pointers before any edits are
+    /// applied. Callers of this constructor must ensure `range` is not
+    /// invalidated between pointer creation and any later
+    /// [`Self::try_to_node`]/[`Self::try_to_node_in_mutable_tree`] call.
+    pub fn new_in_mutable_tree(node: &SyntaxNode<L>) -> Self {
         Self { kind: node.kind(), range: node.text_range() }
     }
 
@@ -79,6 +95,13 @@ impl<L: Language> SyntaxNodePtr<L> {
     /// failure.
     pub fn to_node(&self, root: &SyntaxNode<L>) -> SyntaxNode<L> {
         self.try_to_node(root).unwrap_or_else(|| panic!("can't resolve {self:?} with {root:?}"))
+    }
+
+    /// Like [`Self::to_node`], but skips the immutability assertion on `root`.
+    /// See [`Self::try_to_node_in_mutable_tree`] for the caller invariant.
+    pub fn to_node_in_mutable_tree(&self, root: &SyntaxNode<L>) -> SyntaxNode<L> {
+        self.try_to_node_in_mutable_tree(root)
+            .unwrap_or_else(|| panic!("can't resolve {self:?} with {root:?}"))
     }
 
     /// "Dereferences" the pointer to get the [`SyntaxNode`] it points to.
@@ -97,6 +120,14 @@ impl<L: Language> SyntaxNodePtr<L> {
     /// `O(log(N))` in the size of the tree is not too wrong!
     pub fn try_to_node(&self, root: &SyntaxNode<L>) -> Option<SyntaxNode<L>> {
         assert!(!root.is_mutable(), "tree is mutable");
+        self.try_to_node_in_mutable_tree(root)
+    }
+
+    /// Like [`Self::try_to_node`], but skips the immutability assertion on
+    /// `root`. Callers must ensure `root` has not been mutated in a way that
+    /// would shift the node at `self.range`; otherwise the result is
+    /// meaningless (no UB, but arbitrary).
+    pub fn try_to_node_in_mutable_tree(&self, root: &SyntaxNode<L>) -> Option<SyntaxNode<L>> {
         if root.parent().is_some() {
             return None;
         }
@@ -142,9 +173,22 @@ impl<N: AstNode> AstPtr<N> {
         Self { raw: SyntaxNodePtr::new(node.syntax()) }
     }
 
+    /// Like [`Self::new`], but skips the immutability assertion. See
+    /// [`SyntaxNodePtr::new_in_mutable_tree`] for the caller invariant.
+    pub fn new_in_mutable_tree(node: &N) -> Self {
+        Self { raw: SyntaxNodePtr::new_in_mutable_tree(node.syntax()) }
+    }
+
     /// Like `Self::try_to_node` but panics on failure.
     pub fn to_node(&self, root: &SyntaxNode<N::Language>) -> N {
         self.try_to_node(root).unwrap_or_else(|| panic!("can't resolve {self:?} with {root:?}"))
+    }
+
+    /// Like [`Self::to_node`], but skips the immutability assertion on
+    /// `root`. See [`SyntaxNodePtr::try_to_node_in_mutable_tree`].
+    pub fn to_node_in_mutable_tree(&self, root: &SyntaxNode<N::Language>) -> N {
+        self.try_to_node_in_mutable_tree(root)
+            .unwrap_or_else(|| panic!("can't resolve {self:?} with {root:?}"))
     }
 
     /// Given the root node containing the node `n` that `self` is a pointer to,
@@ -152,6 +196,12 @@ impl<N: AstNode> AstPtr<N> {
     pub fn try_to_node(&self, root: &SyntaxNode<N::Language>) -> Option<N> {
         // The above mentioned panic is handled by SyntaxNodePtr
         N::cast(self.raw.try_to_node(root)?)
+    }
+
+    /// Like [`Self::try_to_node`], but skips the immutability assertion on
+    /// `root`. See [`SyntaxNodePtr::try_to_node_in_mutable_tree`].
+    pub fn try_to_node_in_mutable_tree(&self, root: &SyntaxNode<N::Language>) -> Option<N> {
+        N::cast(self.raw.try_to_node_in_mutable_tree(root)?)
     }
 
     /// Returns the underlying [`SyntaxNodePtr`].
